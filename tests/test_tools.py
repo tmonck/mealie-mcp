@@ -12,8 +12,8 @@ class FakeMealie:
     """Just enough of Mealie's API for the organizer and image tools."""
 
     def __init__(self):
-        self.items = {"tags": [self._item("Dinner", 1)], "categories": [self._item("Main Course", 1)]}
-        self.recipe = {"id": "r1", "slug": "soup", "name": "Soup", "tags": [], "recipeCategory": []}
+        self.items = {"tags": [self._item("Dinner", 1)], "categories": [self._item("Main Course", 1)], "tools": [self._item("Dutch Oven", 1)]}
+        self.recipe = {"id": "r1", "slug": "soup", "name": "Soup", "tags": [], "recipeCategory": [], "tools": []}
         self.calls = []
 
     @staticmethod
@@ -61,6 +61,7 @@ def fake(monkeypatch):
 @pytest.mark.parametrize("tool,kind,existing", [
     (server.set_recipe_tags, "tags", "Dinner"),
     (server.set_recipe_categories, "categories", "Main Course"),
+    (server.set_recipe_kitchen_tools, "tools", "Dutch Oven"),
 ])
 def test_add_create_keep_remove(fake, tool, kind, existing):
     # Existing one matched in another case, new one created once.
@@ -70,17 +71,26 @@ def test_add_create_keep_remove(fake, tool, kind, existing):
     assert asyncio.run(tool("soup", add=["Quick"])) == [existing, "Quick"]
     assert fake.posted(kind) == 1
     assert asyncio.run(tool("soup", remove=["quick"])) == [existing]
-    other = "recipeCategory" if kind == "tags" else "tags"
-    assert fake.recipe[other] == []
+    assert all(fake.recipe[field] == [] for k, field in server._RECIPE_FIELDS.items() if k != kind)
     with pytest.raises(ValueError):
         asyncio.run(tool("soup", add=[" "]))
 
 
 def test_create_and_import_with_organizers(fake):
-    out = asyncio.run(server.create_recipe("Soup", ["water"], ["boil"], tags=["dinner"], categories=["Soups"]))
-    assert (out["tags"], out["categories"]) == (["Dinner"], ["Soups"])
-    out = asyncio.run(server.import_recipe_from_url("https://x.test", tags=["New"], categories=["main course"]))
-    assert (out["tags"], out["categories"]) == (["Dinner", "New"], ["Soups", "Main Course"])
+    out = asyncio.run(server.create_recipe("Soup", ["water"], ["boil"], tags=["dinner"], categories=["Soups"], kitchen_tools=["Whisk"]))
+    assert (out["tags"], out["categories"], out["tools"]) == (["Dinner"], ["Soups"], ["Whisk"])
+    out = asyncio.run(server.import_recipe_from_url("https://x.test", tags=["New"], categories=["main course"], kitchen_tools=["dutch oven"]))
+    assert (out["tags"], out["categories"], out["tools"]) == (["Dinner", "New"], ["Soups", "Main Course"], ["Whisk", "Dutch Oven"])
+
+
+def test_create_organizers_without_recipe(fake):
+    out = asyncio.run(server.create_organizers(tags=["dinner"], kitchen_tools=["Whisk", "whisk"]))
+    assert out == {"tags": ["Dinner"], "categories": [], "kitchen_tools": ["Whisk", "Whisk"]}
+    assert (fake.posted("tags"), fake.posted("categories"), fake.posted("tools")) == (0, 0, 1)
+    assert not any("/recipes" in path for _, path in fake.calls)
+    assert asyncio.run(server.list_kitchen_tools()) == ["Dutch Oven", "Whisk"]
+    with pytest.raises(ValueError):
+        asyncio.run(server.create_organizers(tags=[" "]))
 
 
 def test_create_without_organizers_leaves_them_alone(fake):

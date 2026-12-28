@@ -155,14 +155,17 @@ async def import_recipe_from_url(
     include_tags: bool = True,
     tags: list[str] | None = None,
     categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Scrape a recipe web page into Mealie. Returns the new recipe. `tags` and `categories` are
-    extra names to add after import (created if missing)."""
+    """Scrape a recipe web page into Mealie. Returns the new recipe. `tags`, `categories` and
+    `kitchen_tools` (equipment) are extra names to add after import (created if missing)."""
     slug = await mealie().post("/api/recipes/create/url", {"url": url, "includeTags": include_tags})
     if _clean_names(tags):
         await _apply_organizers(slug, "tags", tags)
     if _clean_names(categories):
         await _apply_organizers(slug, "categories", categories)
+    if _clean_names(kitchen_tools):
+        await _apply_organizers(slug, "tools", kitchen_tools)
     return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
 
 
@@ -179,14 +182,18 @@ async def create_recipe(
     source_url: str | None = None,
     tags: list[str] | None = None,
     categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a recipe from scratch. Ingredients are free-text lines ("2 cups flour");
-    instructions are one string per step. Times are free text ("20 minutes"). Tags and
-    categories are names, created if missing."""
+    instructions are one string per step. Times are free text ("20 minutes"). Tags,
+    categories and kitchen_tools (equipment) are names, created if missing."""
     # Resolve these first, so a failure here doesn't leave an empty recipe behind.
-    tag_names, category_names = _clean_names(tags), _clean_names(categories)
-    tag_items = await _resolve_organizers("tags", tag_names) if tag_names else []
-    category_items = await _resolve_organizers("categories", category_names) if category_names else []
+    requested: dict[OrganizerKind, list[str] | None] = {"tags": tags, "categories": categories, "tools": kitchen_tools}
+    organizers = {
+        _RECIPE_FIELDS[kind]: await _resolve_organizers(kind, names)
+        for kind, given in requested.items()
+        if (names := _clean_names(given))
+    }
     slug = await mealie().post("/api/recipes", {"name": name})
     patch: dict[str, Any] = {
         "description": description,
@@ -203,10 +210,7 @@ async def create_recipe(
         patch["totalTime"] = total_time
     if source_url:
         patch["orgURL"] = source_url
-    if tag_items:
-        patch["tags"] = tag_items
-    if category_items:
-        patch["recipeCategory"] = category_items
+    patch.update(organizers)
     return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
 
 
@@ -224,7 +228,8 @@ async def update_recipe(
     rating: int | None = None,
 ) -> dict[str, Any]:
     """Update parts of a recipe. Only the fields you pass are changed; ingredients/instructions
-    replace the whole list when given."""
+    replace the whole list when given. For tags, categories or kitchen tools use set_recipe_tags,
+    set_recipe_categories or set_recipe_kitchen_tools."""
     patch: dict[str, Any] = {}
     if name is not None:
         patch["name"] = name
@@ -310,8 +315,12 @@ def _organizer_matches(item: dict, name: str) -> bool:
     return (item.get("name") or "").casefold() == key or (item.get("slug") or "").casefold() == key
 
 
-async def _resolve_organizers(kind: Literal["tags", "categories"], names: list[str]) -> list[dict]:
-    """Look up tags/categories by name or slug, creating the ones that don't exist."""
+OrganizerKind = Literal["tags", "categories", "tools"]
+_RECIPE_FIELDS: dict[OrganizerKind, str] = {"tags": "tags", "categories": "recipeCategory", "tools": "tools"}
+
+
+async def _resolve_organizers(kind: OrganizerKind, names: list[str]) -> list[dict]:
+    """Look up tags/categories/kitchen tools by name or slug, creating the ones that don't exist."""
     existing: list[dict] = (await mealie().get(f"/api/organizers/{kind}", {"perPage": -1})).get("items", [])
     found = []
     for name in names:
@@ -324,11 +333,11 @@ async def _resolve_organizers(kind: Literal["tags", "categories"], names: list[s
 
 
 async def _apply_organizers(
-    slug: str, kind: Literal["tags", "categories"], add: list[str] | None, remove: list[str] | None = None
+    slug: str, kind: OrganizerKind, add: list[str] | None, remove: list[str] | None = None
 ) -> dict:
-    """Add/remove a recipe's tags or categories, keeping the others. Returns the patched recipe."""
+    """Add/remove a recipe's tags, categories or kitchen tools, keeping the others. Returns the patched recipe."""
     add, remove = _clean_names(add), _clean_names(remove)
-    field = "tags" if kind == "tags" else "recipeCategory"
+    field = _RECIPE_FIELDS[kind]
     current: list[dict] = (await mealie().get(f"/api/recipes/{slug}")).get(field) or []
     to_add = await _resolve_organizers(kind, add) if add else []
     merged: dict[str, dict] = {}
@@ -358,6 +367,44 @@ async def set_recipe_categories(slug: str, add: list[str] | None = None, remove:
         raise ValueError("nothing to update: give categories to add or remove")
     recipe = await _apply_organizers(slug, "categories", add, remove)
     return [c.get("name", "") for c in recipe.get("recipeCategory") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def set_recipe_kitchen_tools(slug: str, add: list[str] | None = None, remove: list[str] | None = None) -> list[str]:
+    """Add and/or remove the kitchen tools (equipment such as "Dutch oven") a recipe needs. Names
+    are free text, matched case-insensitively by name or slug; ones in `add` that don't exist yet
+    are created. Kitchen tools not named in `remove` are kept. Returns the recipe's final list."""
+    if not _clean_names(add) and not _clean_names(remove):
+        raise ValueError("nothing to update: give kitchen tools to add or remove")
+    recipe = await _apply_organizers(slug, "tools", add, remove)
+    return [t.get("name", "") for t in recipe.get("tools") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def create_organizers(
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Create tags, categories and/or kitchen tools without adding them to a recipe. Ones that
+    already exist are left alone. Returns the resulting names. To put them on a recipe, use
+    set_recipe_tags, set_recipe_categories or set_recipe_kitchen_tools, which also create them."""
+    wanted: dict[OrganizerKind, list[str]] = {
+        "tags": _clean_names(tags),
+        "categories": _clean_names(categories),
+        "tools": _clean_names(kitchen_tools),
+    }
+    if not any(wanted.values()):
+        raise ValueError("nothing to create: give tags, categories or kitchen_tools")
+    names = {k: [i["name"] for i in await _resolve_organizers(k, v)] if v else [] for k, v in wanted.items()}
+    return {"tags": names["tags"], "categories": names["categories"], "kitchen_tools": names["tools"]}
+
+
+@mcp.tool(annotations=READ)
+async def list_kitchen_tools() -> list[str]:
+    """List the names of all kitchen tools (equipment such as "Dutch oven") known to Mealie."""
+    data = await mealie().get("/api/organizers/tools", {"perPage": -1})
+    return sorted(t["name"] for t in data.get("items", []))
 
 
 @mcp.tool(annotations=READ)
