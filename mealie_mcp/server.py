@@ -11,6 +11,8 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 import uvicorn
+from pydantic import BaseModel, ConfigDict
+from pydantic.json_schema import SkipJsonSchema
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
@@ -148,9 +150,19 @@ async def get_recipe(slug: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=WRITE)
-async def import_recipe_from_url(url: str, include_tags: bool = True) -> dict[str, Any]:
-    """Scrape a recipe web page into Mealie. Returns the new recipe."""
+async def import_recipe_from_url(
+    url: str,
+    include_tags: bool = True,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+) -> dict[str, Any]:
+    """Scrape a recipe web page into Mealie. Returns the new recipe. `tags` and `categories` are
+    extra names to add after import (created if missing)."""
     slug = await mealie().post("/api/recipes/create/url", {"url": url, "includeTags": include_tags})
+    if _clean_names(tags):
+        await _apply_organizers(slug, "tags", tags)
+    if _clean_names(categories):
+        await _apply_organizers(slug, "categories", categories)
     return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
 
 
@@ -165,9 +177,16 @@ async def create_recipe(
     cook_time: str | None = None,
     total_time: str | None = None,
     source_url: str | None = None,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a recipe from scratch. Ingredients are free-text lines ("2 cups flour");
-    instructions are one string per step. Times are free text ("20 minutes")."""
+    instructions are one string per step. Times are free text ("20 minutes"). Tags and
+    categories are names, created if missing."""
+    # Resolve these first, so a failure here doesn't leave an empty recipe behind.
+    tag_names, category_names = _clean_names(tags), _clean_names(categories)
+    tag_items = await _resolve_organizers("tags", tag_names) if tag_names else []
+    category_items = await _resolve_organizers("categories", category_names) if category_names else []
     slug = await mealie().post("/api/recipes", {"name": name})
     patch: dict[str, Any] = {
         "description": description,
@@ -184,6 +203,10 @@ async def create_recipe(
         patch["totalTime"] = total_time
     if source_url:
         patch["orgURL"] = source_url
+    if tag_items:
+        patch["tags"] = tag_items
+    if category_items:
+        patch["recipeCategory"] = category_items
     return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
 
 
@@ -229,18 +252,33 @@ async def update_recipe(
 _IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}
 
 
-@mcp.tool(annotations=WRITE)
+class AttachedFile(BaseModel):
+    """A file attached in the chat, as a temporary https download link."""
+
+    # The field names and which are required follow ChatGPT's `openai/fileParams` contract.
+    model_config = ConfigDict(extra="forbid")
+
+    download_url: str
+    file_id: str
+    mime_type: str = ""
+    file_name: str = ""
+
+
+@mcp.tool(annotations=WRITE, meta={"openai/fileParams": ["file"]})
 async def set_recipe_image(
     slug: str,
+    file: AttachedFile | SkipJsonSchema[None] = None,
     image_url: str | None = None,
     image_base64: str | None = None,
     extension: Literal["jpg", "jpeg", "png", "webp", "gif"] = "jpg",
 ) -> dict[str, Any]:
-    """Set or replace a recipe's picture. Give either image_url (Mealie downloads it) or
-    image_base64 (raw base64 image data, with extension matching its format). Replaces any
-    existing image."""
-    if bool(image_url) == bool(image_base64):
-        raise ValueError("provide exactly one of image_url or image_base64")
+    """Set or replace a recipe's picture. Give exactly one of: file (an image attached in the
+    chat), image_url (a direct image link), or image_base64 (raw base64 image data, with
+    extension matching its format; last resort). Replaces any existing image."""
+    if sum(map(bool, (file, image_url, image_base64))) != 1:
+        raise ValueError("provide exactly one of file, image_url or image_base64")
+    if file:
+        image_url = file.download_url  # Mealie downloads it, and refuses private addresses
     if image_url:
         await mealie().post(f"/api/recipes/{slug}/image", {"url": image_url})
     else:
@@ -261,6 +299,65 @@ async def delete_recipe(slug: str) -> str:
     """Permanently delete a recipe by slug. Confirm with the user first."""
     await mealie().delete(f"/api/recipes/{slug}")
     return f"Deleted recipe {slug}"
+
+
+def _clean_names(names: list[str] | None) -> list[str]:
+    return [n.strip() for n in (names or []) if n and n.strip()]
+
+
+def _organizer_matches(item: dict, name: str) -> bool:
+    key = name.casefold()
+    return (item.get("name") or "").casefold() == key or (item.get("slug") or "").casefold() == key
+
+
+async def _resolve_organizers(kind: Literal["tags", "categories"], names: list[str]) -> list[dict]:
+    """Look up tags/categories by name or slug, creating the ones that don't exist."""
+    existing: list[dict] = (await mealie().get(f"/api/organizers/{kind}", {"perPage": -1})).get("items", [])
+    found = []
+    for name in names:
+        item = next((i for i in existing if _organizer_matches(i, name)), None)
+        if item is None:
+            item = await mealie().post(f"/api/organizers/{kind}", {"name": name})
+            existing.append(item)
+        found.append(item)
+    return found
+
+
+async def _apply_organizers(
+    slug: str, kind: Literal["tags", "categories"], add: list[str] | None, remove: list[str] | None = None
+) -> dict:
+    """Add/remove a recipe's tags or categories, keeping the others. Returns the patched recipe."""
+    add, remove = _clean_names(add), _clean_names(remove)
+    field = "tags" if kind == "tags" else "recipeCategory"
+    current: list[dict] = (await mealie().get(f"/api/recipes/{slug}")).get(field) or []
+    to_add = await _resolve_organizers(kind, add) if add else []
+    merged: dict[str, dict] = {}
+    for item in [*current, *to_add]:
+        if not any(_organizer_matches(item, name) for name in remove):
+            merged.setdefault(item["id"], item)
+    return await mealie().patch(f"/api/recipes/{slug}", {field: list(merged.values())})
+
+
+@mcp.tool(annotations=WRITE)
+async def set_recipe_tags(slug: str, add: list[str] | None = None, remove: list[str] | None = None) -> list[str]:
+    """Add and/or remove tags on a recipe. Tag names are free text, matched case-insensitively by
+    name or slug; tags in `add` that don't exist yet are created. Tags not named in `remove` are
+    kept. Returns the recipe's final tag names."""
+    if not _clean_names(add) and not _clean_names(remove):
+        raise ValueError("nothing to update: give tags to add or remove")
+    recipe = await _apply_organizers(slug, "tags", add, remove)
+    return [t.get("name", "") for t in recipe.get("tags") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def set_recipe_categories(slug: str, add: list[str] | None = None, remove: list[str] | None = None) -> list[str]:
+    """Add and/or remove categories on a recipe. Category names are free text, matched
+    case-insensitively by name or slug; categories in `add` that don't exist yet are created.
+    Categories not named in `remove` are kept. Returns the recipe's final category names."""
+    if not _clean_names(add) and not _clean_names(remove):
+        raise ValueError("nothing to update: give categories to add or remove")
+    recipe = await _apply_organizers(slug, "categories", add, remove)
+    return [c.get("name", "") for c in recipe.get("recipeCategory") or []]
 
 
 @mcp.tool(annotations=READ)

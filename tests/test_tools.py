@@ -1,0 +1,122 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from mealie_mcp import server
+from mealie_mcp.mealie import MealieClient
+
+
+class FakeMealie:
+    """Just enough of Mealie's API for the organizer and image tools."""
+
+    def __init__(self):
+        self.items = {"tags": [self._item("Dinner", 1)], "categories": [self._item("Main Course", 1)]}
+        self.recipe = {"id": "r1", "slug": "soup", "name": "Soup", "tags": [], "recipeCategory": []}
+        self.calls = []
+
+    @staticmethod
+    def _item(name, n):
+        return {"id": f"{name}-{n}", "groupId": "g", "name": name, "slug": name.lower().replace(" ", "-")}
+
+    def __call__(self, r):
+        path = r.url.path
+        self.calls.append((r.method, path))
+        if path.startswith("/api/organizers/"):
+            kind = path.rsplit("/", 1)[1]
+            if r.method == "GET":
+                return httpx.Response(200, json={"items": self.items[kind]})
+            item = self._item(json.loads(r.content)["name"], len(self.items[kind]) + 1)
+            self.items[kind].append(item)
+            return httpx.Response(201, json=item)
+        if path == "/api/recipes" and r.method == "POST":
+            return httpx.Response(201, json="soup")
+        if path == "/api/recipes/create/url":
+            return httpx.Response(201, json="soup")
+        if path == "/api/recipes/soup/image":
+            self.upload = r.content
+            return httpx.Response(200, json={"image": "x"})
+        if r.method == "PATCH":
+            self.recipe.update(json.loads(r.content))
+        return httpx.Response(200, json=self.recipe)
+
+    def posted(self, kind):
+        return self.calls.count(("POST", f"/api/organizers/{kind}"))
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    f = FakeMealie()
+
+    def client():
+        c = MealieClient("http://mealie.test", "t")
+        c._http = httpx.AsyncClient(base_url="http://mealie.test", transport=httpx.MockTransport(f))
+        return c
+
+    monkeypatch.setattr(server, "mealie", client)
+    return f
+
+
+@pytest.mark.parametrize("tool,kind,existing", [
+    (server.set_recipe_tags, "tags", "Dinner"),
+    (server.set_recipe_categories, "categories", "Main Course"),
+])
+def test_add_create_keep_remove(fake, tool, kind, existing):
+    # Existing one matched in another case, new one created once.
+    assert asyncio.run(tool("soup", add=[existing.upper(), "Quick", "quick", " "])) == [existing, "Quick"]
+    assert fake.posted(kind) == 1
+    # Others are kept, and adding again changes nothing.
+    assert asyncio.run(tool("soup", add=["Quick"])) == [existing, "Quick"]
+    assert fake.posted(kind) == 1
+    assert asyncio.run(tool("soup", remove=["quick"])) == [existing]
+    other = "recipeCategory" if kind == "tags" else "tags"
+    assert fake.recipe[other] == []
+    with pytest.raises(ValueError):
+        asyncio.run(tool("soup", add=[" "]))
+
+
+def test_create_and_import_with_organizers(fake):
+    out = asyncio.run(server.create_recipe("Soup", ["water"], ["boil"], tags=["dinner"], categories=["Soups"]))
+    assert (out["tags"], out["categories"]) == (["Dinner"], ["Soups"])
+    out = asyncio.run(server.import_recipe_from_url("https://x.test", tags=["New"], categories=["main course"]))
+    assert (out["tags"], out["categories"]) == (["Dinner", "New"], ["Soups", "Main Course"])
+
+
+def test_create_without_organizers_leaves_them_alone(fake):
+    asyncio.run(server.create_recipe("Soup", ["water"], ["boil"]))
+    assert not any("organizers" in path for _, path in fake.calls)
+
+
+FILE = {"download_url": "https://files.test/x?sig=1", "file_id": "file_1"}
+
+
+@pytest.mark.parametrize("args", [{"file": FILE}, {"image_url": FILE["download_url"]}])
+def test_image_by_link(fake, args):
+    asyncio.run(server.mcp.call_tool("set_recipe_image", {"slug": "soup", **args}))
+    assert ("POST", "/api/recipes/soup/image") in fake.calls
+    assert json.loads(fake.upload) == {"url": FILE["download_url"]}
+
+
+def test_image_base64(fake):
+    asyncio.run(server.set_recipe_image("soup", image_base64="aGVsbG8=", extension="png"))
+    assert b"hello" in fake.upload and b"image.png" in fake.upload
+
+
+@pytest.mark.parametrize("args", [{}, {"image_url": "https://a.test/x", "image_base64": "aGVsbG8="}])
+def test_image_needs_exactly_one_source(fake, args):
+    with pytest.raises(ValueError):
+        asyncio.run(server.set_recipe_image("soup", **args))
+    assert fake.calls == []
+
+
+def test_image_tool_matches_chatgpt_contract():
+    tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "set_recipe_image")
+    wire = tool.model_dump(mode="json", by_alias=True)
+    assert wire["_meta"]["openai/fileParams"] == ["file"]
+    schema = wire["inputSchema"]
+    assert schema["required"] == ["slug"]
+    ref = schema["$defs"][schema["properties"]["file"]["$ref"].rsplit("/", 1)[1]]
+    assert set(ref["properties"]) == {"download_url", "file_id", "mime_type", "file_name"}
+    assert sorted(ref["required"]) == ["download_url", "file_id"]
+    assert all(p["type"] == "string" for p in ref["properties"].values())
