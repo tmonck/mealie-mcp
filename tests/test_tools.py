@@ -83,6 +83,20 @@ def test_create_and_import_with_organizers(fake):
     assert (out["tags"], out["categories"], out["tools"]) == (["Dinner", "New"], ["Soups", "Main Course"], ["Whisk", "Dutch Oven"])
 
 
+@pytest.mark.parametrize("existing,asked", [
+    ("Kid-Friendly", "kid friendly"), ("Creme Brulee", "Crème Brûlée"), ("Mac & Cheese", "Mac Cheese"), ("🔥", "🔥"),
+])
+def test_same_slug_is_the_same_item(fake, existing, asked):
+    fake.items["tags"] = [fake._item(existing, 1)]
+    assert asyncio.run(server.set_recipe_tags("soup", add=[asked])) == [existing]
+    assert fake.posted("tags") == 0
+    assert asyncio.run(server.set_recipe_tags("soup", remove=[asked])) == []
+
+
+def test_different_symbols_stay_different(fake):
+    assert asyncio.run(server.set_recipe_tags("soup", add=["🔥", "🌶"])) == ["🔥", "🌶"]
+
+
 def test_create_organizers_without_recipe(fake):
     out = asyncio.run(server.create_organizers(tags=["dinner"], kitchen_tools=["Whisk", "whisk"]))
     assert out == {"tags": ["Dinner"], "categories": [], "kitchen_tools": ["Whisk", "Whisk"]}

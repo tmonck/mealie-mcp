@@ -47,8 +47,9 @@ _CALLBACK_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 def _redirect_uri_allowed(uri: str, allowed: list[str]) -> bool:
     """Exact match, with two exceptions: loopback hosts ignore the port (RFC 8252 s7.3), and an
-    https entry ending in "/*" accepts exactly one plain path segment there. ChatGPT needs the
-    latter, because every plugin gets its own https://chatgpt.com/connector/oauth/<id>."""
+    https entry ending in "/*" accepts exactly one plain path segment there. That suits ChatGPT,
+    whose callback ends in an ID (https://chatgpt.com/connector/oauth/<id>) that seems to depend
+    on this server's address. Prefer the exact URI once it is known."""
     u = urlsplit(uri)
     for a in allowed:
         if a.endswith("/*"):

@@ -142,7 +142,7 @@ Every failure toast in Claude includes an `ofid_…` reference; if you file an i
 | `MCP_DATA_DIR` | `/data` | Where `auth_state.json` lives |
 | `MCP_ACCESS_TOKEN_TTL` | `3600` | Access token lifetime (s). Claude refreshes automatically. |
 | `MCP_REFRESH_TOKEN_TTL` | `2592000` | Refresh token lifetime (s) — how long before you must log in again |
-| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai, Meta (Muse) callbacks + loopback | Comma-separated allowlist for OAuth clients. An https entry may end in `/*` to accept one path segment, e.g. `https://chatgpt.com/connector/oauth/*` for ChatGPT, which gives every plugin its own callback. That trusts any ChatGPT plugin that can reach this server, so only sign in to connections you started |
+| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai, Meta (Muse) callbacks + loopback | Comma-separated allowlist for OAuth clients. An https entry may end in `/*` to accept one path segment, e.g. `https://chatgpt.com/connector/oauth/*` for ChatGPT, whose callback ends in an ID you can't know beforehand. That trusts any ChatGPT plugin that can reach this server, so once connected, prefer the exact URI (rejected ones are logged) |
 
 ## Security notes
 

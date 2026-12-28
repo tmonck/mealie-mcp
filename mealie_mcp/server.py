@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import re
+import unicodedata
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -310,9 +312,16 @@ def _clean_names(names: list[str] | None) -> list[str]:
     return [n.strip() for n in (names or []) if n and n.strip()]
 
 
+def _organizer_key(name: str) -> str:
+    """Reduce a name roughly the way Mealie builds slugs. Mealie refuses a second item with the
+    same slug, so "Kid Friendly" has to find an existing "Kid-Friendly"."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", "-", plain).strip("-") or name.casefold()
+
+
 def _organizer_matches(item: dict, name: str) -> bool:
-    key = name.casefold()
-    return (item.get("name") or "").casefold() == key or (item.get("slug") or "").casefold() == key
+    key = _organizer_key(name)
+    return key in (_organizer_key(item.get("name") or ""), _organizer_key(item.get("slug") or ""))
 
 
 OrganizerKind = Literal["tags", "categories", "tools"]
