@@ -12,6 +12,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 import secrets
 import time
 from pathlib import Path
@@ -41,12 +42,20 @@ AUTH_CODE_TTL = 300
 STATE_TTL = 600
 MAX_FAILED_LOGINS = 5
 LOCKOUT_SECONDS = 300
+_CALLBACK_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def _redirect_uri_allowed(uri: str, allowed: list[str]) -> bool:
-    """Exact match, except loopback hosts where the port is ignored (RFC 8252 s7.3)."""
+    """Exact match, with two exceptions: loopback hosts ignore the port (RFC 8252 s7.3), and an
+    https entry ending in "/*" accepts exactly one plain path segment there. ChatGPT needs the
+    latter, because every plugin gets its own https://chatgpt.com/connector/oauth/<id>."""
     u = urlsplit(uri)
     for a in allowed:
+        if a.endswith("/*"):
+            prefix = a[:-1]
+            if prefix.startswith("https://") and uri.startswith(prefix) and _CALLBACK_ID.fullmatch(uri[len(prefix):]):
+                return True
+            continue
         p = urlsplit(a)
         if u.scheme != p.scheme or u.path != p.path:
             continue
@@ -122,6 +131,7 @@ class MealieOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         for uri in client_info.redirect_uris or []:
             if not _redirect_uri_allowed(str(uri), self.settings.mcp_allowed_redirect_uris):
+                log.warning("Rejected redirect URI %r from client %r", str(uri), client_info.client_name)
                 raise RegistrationError(
                     "invalid_redirect_uri",
                     f"redirect_uri {uri} is not allowed by this server (see MCP_ALLOWED_REDIRECT_URIS)",

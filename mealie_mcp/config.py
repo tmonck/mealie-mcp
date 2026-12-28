@@ -1,3 +1,4 @@
+import re
 from typing import Annotated
 
 from pydantic import AnyHttpUrl, field_validator
@@ -36,7 +37,11 @@ class Settings(BaseSettings):
     @classmethod
     def _split_csv(cls, v):
         if isinstance(v, str):
-            return [s.strip() for s in v.split(",") if s.strip()]
+            v = [s.strip() for s in v.split(",") if s.strip()]
+        for uri in v:
+            # "*" may only stand for a whole last path segment below a real https path.
+            if "*" in uri and not re.fullmatch(r"https://[^/*@?#]+(/[^/*?#]+)+/\*", uri):
+                raise ValueError(f"unsupported wildcard in redirect URI {uri!r}; use https://host/path/*")
         return v
 
     @field_validator("mcp_login_password")

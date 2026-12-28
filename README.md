@@ -5,7 +5,7 @@ A remote MCP server for [Mealie](https://mealie.io) that you can add to Claude a
 - **Streamable HTTP** transport at `/mcp` (what Claude's connectors require)
 - **Built-in OAuth 2.1 authorization server** (dynamic client registration, PKCE, refresh-token rotation) with a single-password login page — nothing else to run
 - Tokens/clients persist to a JSON file, so restarts don't force re-authorisation
-- Only allows the Claude callback URLs as OAuth redirects, so nobody can register a phishing client against your login page
+- Only allows listed callback URLs as OAuth redirects (Claude's by default), so nobody can register a phishing client on their own domain against your login page
 - Failed-login lockout (5 attempts → 5 minute cool-off per IP)
 
 ## Tools
@@ -137,7 +137,7 @@ Every failure toast in Claude includes an `ofid_…` reference; if you file an i
 | `MCP_DATA_DIR` | `/data` | Where `auth_state.json` lives |
 | `MCP_ACCESS_TOKEN_TTL` | `3600` | Access token lifetime (s). Claude refreshes automatically. |
 | `MCP_REFRESH_TOKEN_TTL` | `2592000` | Refresh token lifetime (s) — how long before you must log in again |
-| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai, Meta (Muse) callbacks + loopback | Comma-separated allowlist for OAuth clients |
+| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai, Meta (Muse) callbacks + loopback | Comma-separated allowlist for OAuth clients. An https entry may end in `/*` to accept one path segment, e.g. `https://chatgpt.com/connector/oauth/*` for ChatGPT, which gives every plugin its own callback. That trusts any ChatGPT plugin that can reach this server, so only sign in to connections you started |
 
 ## Security notes
 
